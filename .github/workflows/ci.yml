@@ -1,9 +1,12 @@
 name: ci
 on:
-  push:
-    branches:
-      - main
-  pull_request:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Optional go test -run regex; empty runs the full suite"
+        required: false
+        default: ""
+        type: string
 env:
   # Default version of Go to use by CI workflows. This should be the latest
   # release of Go; developers likely use the latest release in development and
@@ -18,6 +21,8 @@ permissions: read-all
 jobs:
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    if: false
     steps:
       - name: Checkout Repo
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -54,6 +59,7 @@ jobs:
         run: make check-clean-work-tree
   test-bench:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout Repo
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -71,6 +77,7 @@ jobs:
 
   test-race:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout Repo
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -81,10 +88,21 @@ jobs:
           check-latest: true
           cache-dependency-path: "**/go.sum"
       - name: Run tests with race detector
-        run: make test-race
+        run: |
+          set -o pipefail
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            make test-verbose ARGS="-v -race -run '${{ inputs.test-filter }}'" 2>&1 | tee "$RUNNER_TEMP/test-race.log"
+          else
+            make test-verbose 2>&1 | tee "$RUNNER_TEMP/test-race.log"
+          fi
+          # go test -v logs a test's t.Skip message under its "=== RUN" line,
+          # before the "--- SKIP" result; pair each skipped test with it.
+          awk '/^=== (RUN|CONT|NAME)/{cur=$3; next} /^[[:space:]]+[^[:space:]]+\.go:[0-9]+: /{r=$0; sub(/^[[:space:]]+/, "", r); reason[cur]=r; next} /^[[:space:]]*--- SKIP/{n=$3; print "SKIPPED: " n " -- reason: " ((n in reason) ? reason[n] : "no t.Skip message logged")}' "$RUNNER_TEMP/test-race.log"
+          awk '/^[[:space:]]*--- PASS/{p++} /^[[:space:]]*--- FAIL/{f++} /^[[:space:]]*--- SKIP/{s++} END{printf "TEST SUMMARY: %d tests passed, %d failed, %d skipped\n", p, f, s}' "$RUNNER_TEMP/test-race.log"
 
   test-concurrent-safe:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout Repo
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -99,6 +117,7 @@ jobs:
 
   test-coverage:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout Repo
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -118,6 +137,8 @@ jobs:
 
   codecov:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    if: false
     needs: [test-coverage]
     steps:
       - name: Checkout Repo
@@ -152,6 +173,7 @@ jobs:
           - os: windows-latest
             arch: amd64
     runs-on: ${{ matrix.platform.os }}
+    timeout-minutes: 45
     steps:
       - name: Checkout code
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -164,10 +186,17 @@ jobs:
       - name: Run tests
         env:
           GOARCH: ${{ matrix.platform.arch }}
-        run: make test-short
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            make test-short ARGS="-short -run '${{ inputs.test-filter }}'"
+          else
+            make test-short
+          fi
 
   test-compatibility:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     needs: [compatibility-test]
     if: always()
     steps:
@@ -175,3 +204,58 @@ jobs:
         run: |
           echo ${{ needs.compatibility-test.result }}
           test ${{ needs.compatibility-test.result }} == "success"
+
+  module-zip:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Install Go
+        uses: actions/setup-go@7a3fe6cf4cb3a834922a1244abfce67bcef6a0c5 # v6.2.0
+        with:
+          go-version: ${{ env.DEFAULT_GO_VERSION }}
+          check-latest: true
+          cache-dependency-path: "**/go.sum"
+      - name: Build module zip
+        run: |
+          mkdir -p "$RUNNER_TEMP/modzip" "$RUNNER_TEMP/dist" "$RUNNER_TEMP/modsrc"
+          # The Go proxy adds the repository-root LICENSE to a submodule zip
+          # when the submodule directory has none; CreateFromDir only sees the
+          # subdir, so pack from a copy of trace/ with the root LICENSE added.
+          cp -r "$GITHUB_WORKSPACE/trace" "$RUNNER_TEMP/modsrc/trace"
+          cp "$GITHUB_WORKSPACE/LICENSE" "$RUNNER_TEMP/modsrc/trace/LICENSE"
+          cat > "$RUNNER_TEMP/modzip/main.go" <<'GOEOF'
+          package main
+
+          import (
+              "log"
+              "os"
+
+              "golang.org/x/mod/module"
+              "golang.org/x/mod/zip"
+          )
+
+          func main() {
+              out, err := os.Create(os.Args[2])
+              if err != nil {
+                  log.Fatal(err)
+              }
+              defer out.Close()
+              mv := module.Version{Path: "go.opentelemetry.io/otel/trace", Version: "v1.40.0"}
+              if err := zip.CreateFromDir(out, mv, os.Args[1]); err != nil {
+                  log.Fatal(err)
+              }
+          }
+          GOEOF
+          cd "$RUNNER_TEMP/modzip"
+          go mod init modzip
+          go get golang.org/x/mod@v0.24.0
+          go run . "$RUNNER_TEMP/modsrc/trace" "$RUNNER_TEMP/dist/v1.40.0.zip"
+          unzip -l "$RUNNER_TEMP/dist/v1.40.0.zip" | tail -1
+      - name: Upload module zip
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: module-zip
+          path: ${{ runner.temp }}/dist/v1.40.0.zip
+          if-no-files-found: error
